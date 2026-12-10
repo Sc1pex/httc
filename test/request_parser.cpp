@@ -924,3 +924,93 @@ ASYNC_TEST_CASE("Strict chunk size parsing") {
         CHECK(result->value().body == "xyz");
     }
 }
+
+namespace {
+
+// Render cookies sorted by name as "a=1, b=2" so mismatches are readable in test output.
+std::string format_cookies(const httc::Request& req) {
+    std::vector<std::pair<std::string_view, std::string_view>> sorted(
+        req.cookies.begin(), req.cookies.end()
+    );
+    std::ranges::sort(sorted);
+    std::string out;
+    for (const auto& [name, value] : sorted) {
+        if (!out.empty()) {
+            out += ", ";
+        }
+        out += std::string(name) + "=" + std::string(value);
+    }
+    return out;
+}
+
+// Parse a request with the given Cookie line. Returns an empty Request (no cookies) if it
+// was rejected, after recording a failed check, so the remaining checks still run.
+asio::awaitable<httc::Request> parse_with_cookie_line(std::string cookie_line) {
+    auto result = co_await parse_once("GET / HTTP/1.1\r\n" + cookie_line + "\r\n\r\n");
+    CHECK(result.has_value());
+    if (result.has_value()) {
+        INFO("request rejected with error ", static_cast<int>(result->error()));
+        CHECK(result->has_value());
+        if (result->has_value()) {
+            co_return std::move(result->value());
+        }
+    }
+    co_return httc::Request{};
+}
+
+}
+
+// A slightly malformed Cookie header must never fail the whole request: well-formed pairs are
+// kept and malformed ones skipped. Go net/http, axum, actix-web and drogon all accept every
+// request below. Where they disagree on the resulting cookies, the expectation follows the RFC.
+ASYNC_TEST_CASE("Lenient Cookie header parsing") {
+    SUBCASE("No space after semicolon") {
+        auto req = co_await parse_with_cookie_line("Cookie: a=1;b=2");
+        CHECK(format_cookies(req) == "a=1, b=2");
+    }
+
+    SUBCASE("Trailing semicolon") {
+        auto req = co_await parse_with_cookie_line("Cookie: a=1;");
+        CHECK(format_cookies(req) == "a=1");
+    }
+
+    SUBCASE("Empty pair") {
+        auto req = co_await parse_with_cookie_line("Cookie: a=1; ; b=2");
+        CHECK(format_cookies(req) == "a=1, b=2");
+    }
+
+    SUBCASE("Extra spaces") {
+        auto req = co_await parse_with_cookie_line("Cookie: a=1;  b=2");
+        CHECK(format_cookies(req) == "a=1, b=2");
+    }
+
+    SUBCASE("Space inside a value") {
+        auto req = co_await parse_with_cookie_line("Cookie: a=x y; b=2");
+        CHECK(format_cookies(req) == "a=x y, b=2");
+    }
+
+    // Browsers send a nameless cookie (empty name, value "flag"; RFC 6265bis) as just its
+    // value. It cannot be looked up by name, so it is dropped, like axum, actix-web and drogon.
+    SUBCASE("Pair without '='") {
+        auto req = co_await parse_with_cookie_line("Cookie: a=1; flag; b=2");
+        CHECK(format_cookies(req) == "a=1, b=2");
+    }
+
+    // The quotes are part of the value (RFC 6265 section 4.1.1), so they are kept, like axum
+    // and drogon.
+    SUBCASE("Quoted value") {
+        auto req = co_await parse_with_cookie_line("Cookie: a=\"1\"; b=2");
+        CHECK(format_cookies(req) == "a=\"1\", b=2");
+    }
+}
+
+// Header names are case-insensitive (RFC 9110 section 5.1), and proxies converting from
+// HTTP/2 send them lowercase.
+ASYNC_TEST_CASE("Cookie header name is case-insensitive") {
+    for (const std::string name : { "cookie", "COOKIE", "cOoKiE" }) {
+        CAPTURE(name);
+        auto req = co_await parse_with_cookie_line(name + ": a=1; b=2");
+        CHECK(format_cookies(req) == "a=1, b=2");
+        CHECK_FALSE(req.headers.get_one("Cookie").has_value());
+    }
+}
