@@ -46,6 +46,12 @@ private:
         PARSE_COMPLETE,
     };
 
+    // Which section of the message a field line belongs to.
+    enum class FieldSection : uint8_t {
+        HEADERS,
+        TRAILERS,
+    };
+
     asio::awaitable<std::optional<RequestParserError>> parse_request_line();
     asio::awaitable<std::optional<RequestParserError>> parse_headers();
     asio::awaitable<std::optional<RequestParserError>> prepare_parse_body();
@@ -67,7 +73,7 @@ private:
     );
 
     asio::awaitable<std::optional<RequestParserError>>
-        parse_header(std::string_view header_line, Headers& target);
+        parse_header(std::string_view header_line, FieldSection section);
 
     Request m_req;
     State m_state;
@@ -252,7 +258,7 @@ asio::awaitable<std::optional<RequestParserError>> RequestParser<R>::parse_heade
             co_return co_await prepare_parse_body();
         }
 
-        auto result = co_await parse_header(header_lines, m_req.headers);
+        auto result = co_await parse_header(header_lines, FieldSection::HEADERS);
 
         if (result.has_value()) {
             co_return result;
@@ -280,7 +286,7 @@ asio::awaitable<std::optional<RequestParserError>> RequestParser<R>::parse_chunk
             co_return std::nullopt;
         }
 
-        auto result = co_await parse_header(header_line, m_req.trailers);
+        auto result = co_await parse_header(header_line, FieldSection::TRAILERS);
         advance_view(crlf + 2);
 
         if (result.has_value()) {
@@ -291,7 +297,7 @@ asio::awaitable<std::optional<RequestParserError>> RequestParser<R>::parse_chunk
 
 template<Reader R>
 asio::awaitable<std::optional<RequestParserError>>
-    RequestParser<R>::parse_header(std::string_view header_line, Headers& target) {
+    RequestParser<R>::parse_header(std::string_view header_line, FieldSection section) {
     auto colon_pos = header_line.find(':');
     if (colon_pos == std::string::npos) {
         co_return RequestParserError::INVALID_HEADER;
@@ -314,16 +320,25 @@ asio::awaitable<std::optional<RequestParserError>>
         value.remove_suffix(1);
     }
 
-    if (name == "Cookie") {
-        if (!valid_header_value(value)) {
-            co_return RequestParserError::INVALID_HEADER;
+    try {
+        if (section == FieldSection::TRAILERS) {
+            // Trailer lines live in the read buffer, which is reused for later reads, so they
+            // are copied. They are also never merged into header-derived data such as cookies
+            // (RFC 9110 section 6.5.1): a Cookie trailer stays a plain trailer field.
+            m_req.trailers.set(name, value);
+            co_return std::nullopt;
         }
 
-        co_return add_cookies(value);
-    }
+        if (name == "Cookie") {
+            if (!valid_header_value(value)) {
+                co_return RequestParserError::INVALID_HEADER;
+            }
 
-    try {
-        target.set_view(name, value);
+            co_return add_cookies(value);
+        }
+
+        // Header lines point into m_req.m_raw_headers, which lives as long as the request.
+        m_req.headers.set_view(name, value);
     } catch (const std::invalid_argument& e) {
         co_return RequestParserError::INVALID_HEADER;
     }
