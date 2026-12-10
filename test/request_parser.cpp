@@ -700,15 +700,14 @@ ASYNC_TEST_CASE("Cookies") {
 // Before the fix, the parser spun forever without yielding when the read buffer ran out
 // right after a complete trailer line, instead of pulling more data.
 ASYNC_TEST_CASE("Chunked trailers split across reads") {
-    const std::string request =
-        "POST /submit HTTP/1.1\r\n"
-        "Transfer-Encoding: chunked\r\n"
-        "\r\n"
-        "5\r\n"
-        "Hello\r\n"
-        "0\r\n"
-        "Trailer-Header: TrailerValue\r\n"
-        "\r\n";
+    const std::string request = "POST /submit HTTP/1.1\r\n"
+                                "Transfer-Encoding: chunked\r\n"
+                                "\r\n"
+                                "5\r\n"
+                                "Hello\r\n"
+                                "0\r\n"
+                                "Trailer-Header: TrailerValue\r\n"
+                                "\r\n";
 
     auto check_request = [](const std::optional<httc::ParseResult>& result) {
         REQUIRE(result.has_value());
@@ -743,15 +742,14 @@ ASYNC_TEST_CASE("Chunked trailers split across reads") {
 // Trailers must stay valid for as long as the Request they belong to, independent of the
 // parser that produced it, like regular headers do.
 ASYNC_TEST_CASE("Trailers outlive the parser buffer") {
-    const std::string chunked_request =
-        "POST /submit HTTP/1.1\r\n"
-        "Transfer-Encoding: chunked\r\n"
-        "\r\n"
-        "5\r\n"
-        "Hello\r\n"
-        "0\r\n"
-        "Trailer-Header: TrailerValue\r\n"
-        "\r\n";
+    const std::string chunked_request = "POST /submit HTTP/1.1\r\n"
+                                        "Transfer-Encoding: chunked\r\n"
+                                        "\r\n"
+                                        "5\r\n"
+                                        "Hello\r\n"
+                                        "0\r\n"
+                                        "Trailer-Header: TrailerValue\r\n"
+                                        "\r\n";
 
     auto check_trailer = [](const httc::Request& req) {
         auto trailer = req.trailers.get_one("Trailer-Header");
@@ -862,9 +860,7 @@ ASYNC_TEST_CASE("Strict Content-Length parsing") {
     const auto rejected = httc::RequestParserError::INVALID_HEADER;
 
     SUBCASE("Trailing garbage") {
-        check_rejected(
-            co_await parse_once(start + "Content-Length: 3abc\r\n\r\nxyz"), rejected
-        );
+        check_rejected(co_await parse_once(start + "Content-Length: 3abc\r\n\r\nxyz"), rejected);
     }
 
     SUBCASE("Hex prefix") {
@@ -917,8 +913,7 @@ ASYNC_TEST_CASE("Strict chunk size parsing") {
     }
 
     SUBCASE("Chunk extensions are allowed") {
-        auto result =
-            co_await parse_once(start + "3;name=value\r\nxyz\r\n0;last\r\n\r\n");
+        auto result = co_await parse_once(start + "3;name=value\r\nxyz\r\n0;last\r\n\r\n");
         REQUIRE(result.has_value());
         REQUIRE(result->has_value());
         CHECK(result->value().body == "xyz");

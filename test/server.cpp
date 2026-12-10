@@ -36,7 +36,7 @@ std::string send_raw_request(std::shared_ptr<httc::Router> router, const std::st
 
     asio::co_spawn(
         io_ctx,
-        [&]() -> asio::awaitable<void> {
+        [&] -> asio::awaitable<void> {
             asio::ip::tcp::socket socket(io_ctx);
             co_await socket.async_connect(
                 { asio::ip::make_address("127.0.0.1"), port }, asio::use_awaitable

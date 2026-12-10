@@ -154,7 +154,7 @@ ASYNC_TEST_CASE("Response - HEAD has no body") {
     MockWriter writer;
     Response res(writer, true);
 
-    auto body_after_head = [&]() {
+    auto body_after_head = [&] {
         auto end = writer.output.find("\r\n\r\n");
         REQUIRE(end != std::string::npos);
         return writer.output.substr(end + 4);

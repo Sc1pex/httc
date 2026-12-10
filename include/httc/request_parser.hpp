@@ -399,9 +399,11 @@ asio::awaitable<std::optional<RequestParserError>> RequestParser<R>::parse_body_
     // Content-Length = 1*DIGIT (RFC 9110 section 8.6). from_chars only accepts digits, but stops
     // at the first non-digit, so also require that it consumed the whole value: otherwise
     // "3abc" or "0x3" would be read as a prefix.
-    const char* cl_end = content_length_sv.data() + content_length_sv.size();
-    auto res = std::from_chars(content_length_sv.data(), cl_end, content_length);
-    if (res.ec != std::errc() || res.ptr != cl_end) {
+    auto res = std::from_chars(
+        content_length_sv.data(), content_length_sv.data() + content_length_sv.size(),
+        content_length
+    );
+    if (res.ec != std::errc() || res.ptr != content_length_sv.data() + content_length_sv.size()) {
         co_return RequestParserError::INVALID_HEADER;
     }
     if (content_length > m_max_body_size) {
@@ -433,8 +435,9 @@ asio::awaitable<std::optional<RequestParserError>> RequestParser<R>::parse_body_
 
     std::string_view size_line = m_view.substr(0, crlf);
     std::size_t chunk_size = 0;
+    auto res =
+        std::from_chars(size_line.data(), size_line.data() + size_line.size(), chunk_size, 16);
     const char* size_end = size_line.data() + size_line.size();
-    auto res = std::from_chars(size_line.data(), size_end, chunk_size, 16);
     if (res.ec != std::errc()) {
         co_return RequestParserError::INVALID_CHUNK_ENCODING;
     }
