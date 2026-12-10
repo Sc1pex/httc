@@ -57,8 +57,9 @@ awaitable<void> handle_conn(
 
         bool success = false;
         try {
-            Response res{ writer };
             auto req = std::move(req_result).value();
+            // Decided before routing: the router may rewrite a HEAD request to GET.
+            Response res{ writer, req.method == "HEAD" };
             req.set_thread_pool_executor(thread_pool_executor);
             res.set_thread_pool_executor(thread_pool_executor);
             co_await router->handle(req, res);
