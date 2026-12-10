@@ -830,3 +830,97 @@ ASYNC_TEST_CASE("Cookie trailers are kept as trailers") {
     REQUIRE(trailer.has_value());
     CHECK(trailer.value() == "a=from_trailer; session=from_trailer");
 }
+
+namespace {
+
+// Parse a single request from `data` with a fresh parser.
+asio::awaitable<std::optional<httc::ParseResult>> parse_once(std::string data) {
+    auto reader = StringReader{};
+    httc::RequestParser parser{ MAX_HEADER_SIZE, MAX_BODY_SIZE, reader };
+    reader.set_data(std::move(data));
+    co_return co_await parser.next();
+}
+
+void check_rejected(
+    const std::optional<httc::ParseResult>& result, httc::RequestParserError expected
+) {
+    REQUIRE(result.has_value());
+    if (result->has_value()) {
+        INFO("request was accepted with body \"", result->value().body, "\"");
+        CHECK_FALSE(result->has_value());
+        return;
+    }
+    CHECK(static_cast<int>(result->error()) == static_cast<int>(expected));
+}
+
+}
+
+// RFC 9110 section 8.6: Content-Length = 1*DIGIT. Anything else is invalid framing and the
+// request must be rejected (RFC 9112 section 6.3), never parsed as a prefix of the value.
+ASYNC_TEST_CASE("Strict Content-Length parsing") {
+    const std::string start = "POST /submit HTTP/1.1\r\n";
+    const auto rejected = httc::RequestParserError::INVALID_HEADER;
+
+    SUBCASE("Trailing garbage") {
+        check_rejected(
+            co_await parse_once(start + "Content-Length: 3abc\r\n\r\nxyz"), rejected
+        );
+    }
+
+    SUBCASE("Hex prefix") {
+        check_rejected(co_await parse_once(start + "Content-Length: 0x3\r\n\r\nxyz"), rejected);
+    }
+
+    SUBCASE("Two numbers") {
+        check_rejected(co_await parse_once(start + "Content-Length: 3 4\r\n\r\nxyz"), rejected);
+    }
+
+    SUBCASE("Sign") {
+        check_rejected(co_await parse_once(start + "Content-Length: +3\r\n\r\nxyz"), rejected);
+    }
+
+    SUBCASE("Empty value") {
+        check_rejected(co_await parse_once(start + "Content-Length: \r\n\r\nxyz"), rejected);
+    }
+
+    SUBCASE("Conflicting duplicate headers") {
+        check_rejected(
+            co_await parse_once(start + "Content-Length: 0\r\nContent-Length: 3\r\n\r\nxyz"),
+            rejected
+        );
+    }
+
+    SUBCASE("Surrounding whitespace is allowed") {
+        auto result = co_await parse_once(start + "Content-Length:  3 \t\r\n\r\nxyz");
+        REQUIRE(result.has_value());
+        REQUIRE(result->has_value());
+        CHECK(result->value().body == "xyz");
+    }
+}
+
+// RFC 9112 section 7.1: chunk-size = 1*HEXDIG, optionally followed by chunk extensions
+// (";name" or ";name=value"). Anything else must be rejected.
+ASYNC_TEST_CASE("Strict chunk size parsing") {
+    const std::string start = "POST /submit HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n";
+    const auto rejected = httc::RequestParserError::INVALID_CHUNK_ENCODING;
+
+    SUBCASE("Trailing garbage") {
+        check_rejected(co_await parse_once(start + "3zz\r\nxyz\r\n0\r\n\r\n"), rejected);
+    }
+
+    SUBCASE("Hex prefix") {
+        check_rejected(co_await parse_once(start + "0x3\r\n\r\n"), rejected);
+    }
+
+    SUBCASE("Sign") {
+        check_rejected(co_await parse_once(start + "+3\r\nxyz\r\n0\r\n\r\n"), rejected);
+    }
+
+    SUBCASE("Chunk extensions are allowed") {
+        auto result =
+            co_await parse_once(start + "3;name=value\r\nxyz\r\n0;last\r\n\r\n");
+        REQUIRE(result.has_value());
+        REQUIRE(result->has_value());
+        CHECK(result->value().body == "xyz");
+    }
+}
