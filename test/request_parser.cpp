@@ -739,3 +739,94 @@ ASYNC_TEST_CASE("Chunked trailers split across reads") {
         CHECK(reader.is_eof());
     }
 }
+
+// Trailers must stay valid for as long as the Request they belong to, independent of the
+// parser that produced it, like regular headers do.
+ASYNC_TEST_CASE("Trailers outlive the parser buffer") {
+    const std::string chunked_request =
+        "POST /submit HTTP/1.1\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n"
+        "5\r\n"
+        "Hello\r\n"
+        "0\r\n"
+        "Trailer-Header: TrailerValue\r\n"
+        "\r\n";
+
+    auto check_trailer = [](const httc::Request& req) {
+        auto trailer = req.trailers.get_one("Trailer-Header");
+        REQUIRE(trailer.has_value());
+        CHECK(trailer.value() == "TrailerValue");
+    };
+
+    SUBCASE("After parsing the next pipelined request") {
+        auto reader = StringArrayReader{};
+        httc::RequestParser parser{ MAX_HEADER_SIZE, MAX_BODY_SIZE, reader };
+        // Same length as the first request, so it is read into the same bytes of the parser's
+        // buffer and overwrites the trailer's old location in place.
+        const std::string prefix = "GET /";
+        const std::string suffix = " HTTP/1.1\r\n\r\n";
+        const std::string next_request =
+            prefix + std::string(chunked_request.size() - prefix.size() - suffix.size(), 'x')
+            + suffix;
+        REQUIRE(next_request.size() == chunked_request.size());
+        reader.set_data({ chunked_request, next_request });
+
+        auto first = co_await parser.next();
+        REQUIRE(first.has_value());
+        REQUIRE(first->has_value());
+        check_trailer(first->value());
+
+        auto second = co_await parser.next();
+        REQUIRE(second.has_value());
+        REQUIRE(second->has_value());
+        check_trailer(first->value());
+    }
+
+    SUBCASE("After the parser is destroyed") {
+        std::optional<httc::Request> req;
+        {
+            auto reader = StringReader{};
+            httc::RequestParser parser{ MAX_HEADER_SIZE, MAX_BODY_SIZE, reader };
+            reader.set_data(chunked_request);
+
+            auto result = co_await parser.next();
+            REQUIRE(result.has_value());
+            REQUIRE(result->has_value());
+            req = std::move(result->value());
+        }
+        check_trailer(*req);
+    }
+}
+
+// A Cookie trailer is an ordinary trailer field: it must not be merged into the request's
+// cookies (RFC 9110 section 6.5.1), matching Go net/http and hyper.
+ASYNC_TEST_CASE("Cookie trailers are kept as trailers") {
+    auto reader = StringReader{};
+    httc::RequestParser parser{ MAX_HEADER_SIZE, MAX_BODY_SIZE, reader };
+    reader.set_data(
+        "POST /submit HTTP/1.1\r\n"
+        "Cookie: a=from_header\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n"
+        "5\r\n"
+        "Hello\r\n"
+        "0\r\n"
+        "Cookie: a=from_trailer; session=from_trailer\r\n"
+        "\r\n"
+    );
+
+    auto result = co_await parser.next();
+    REQUIRE(result.has_value());
+    REQUIRE(result->has_value());
+    const auto& req = result->value();
+
+    CHECK(req.cookies.size() == 1);
+    CHECK(req.cookies.contains("a"));
+    CHECK(req.cookies.at("a") == "from_header");
+    CHECK_FALSE(req.cookies.contains("session"));
+
+    auto trailer = req.trailers.get_one("Cookie");
+    REQUIRE(trailer.has_value());
+    CHECK(trailer.value() == "a=from_trailer; session=from_trailer");
+}
