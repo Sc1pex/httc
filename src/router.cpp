@@ -108,7 +108,7 @@ asio::awaitable<void> Router::handle(Request& req, Response& res) const {
     std::array<const HandlerPath*, 3> matches = {};
 
     for (const auto& handler : m_handlers) {
-        auto match = handler.path.match(req.uri);
+        auto match = handler.path.match_request(req.uri);
         if (match == URIMatch::FULL_MATCH) {
             matches[0] = &handler;
         } else if (match == URIMatch::PARAM_MATCH) {

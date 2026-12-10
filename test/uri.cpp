@@ -236,3 +236,46 @@ TEST_CASE("String formatting") {
     auto formatted = std::format("{}", *uri);
     REQUIRE(formatted == "/api/v1/users/:userId?active=true&role=admin");
 }
+
+TEST_CASE("Match request against pattern") {
+    auto match = [](std::string_view pattern, std::string_view request) {
+        auto p = httc::URI::parse(pattern);
+        auto r = httc::URI::parse(request);
+        REQUIRE(p.has_value());
+        REQUIRE(r.has_value());
+        return p->match_request(*r);
+    };
+
+    SUBCASE("Literal segments") {
+        CHECK(match("/", "/") == httc::URIMatch::FULL_MATCH);
+        CHECK(match("/api/v1", "/api/v1") == httc::URIMatch::FULL_MATCH);
+        CHECK(match("/api/v1", "/api/v2") == httc::URIMatch::NO_MATCH);
+        CHECK(match("/api/v1", "/api/v1/") == httc::URIMatch::NO_MATCH);
+        CHECK(match("/api/v1", "/api") == httc::URIMatch::NO_MATCH);
+    }
+
+    SUBCASE("Parameters") {
+        CHECK(match("/users/:id", "/users/123") == httc::URIMatch::PARAM_MATCH);
+        CHECK(match("/users/:id", "/users/") == httc::URIMatch::NO_MATCH);
+        CHECK(match("/users/:id", "/users") == httc::URIMatch::NO_MATCH);
+        CHECK(match("/users/:id", "/users/123/x") == httc::URIMatch::NO_MATCH);
+    }
+
+    SUBCASE("Wildcard") {
+        CHECK(match("/static/*", "/static") == httc::URIMatch::WILD_MATCH);
+        CHECK(match("/static/*", "/static/") == httc::URIMatch::WILD_MATCH);
+        CHECK(match("/static/*", "/static/a/b/c") == httc::URIMatch::WILD_MATCH);
+        CHECK(match("/static/*", "/other/a") == httc::URIMatch::NO_MATCH);
+        CHECK(match("/files/:id/*", "/files") == httc::URIMatch::NO_MATCH);
+        CHECK(match("/files/:id/*", "/files/1/a") == httc::URIMatch::WILD_MATCH);
+    }
+
+    SUBCASE("Request segments are literal") {
+        CHECK(match("/admin", "/*") == httc::URIMatch::NO_MATCH);
+        CHECK(match("/admin", "/:x") == httc::URIMatch::NO_MATCH);
+        CHECK(match("/users/:id", "/*") == httc::URIMatch::NO_MATCH);
+        CHECK(match("/users/:id", "/users/*") == httc::URIMatch::PARAM_MATCH);
+        CHECK(match("/:x", "/:x") == httc::URIMatch::PARAM_MATCH);
+        CHECK(match("/*", "/*") == httc::URIMatch::WILD_MATCH);
+    }
+}
