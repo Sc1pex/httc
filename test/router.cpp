@@ -425,3 +425,48 @@ ASYNC_TEST_CASE("Middleware") {
         REQUIRE(call_order[3] == 5);
     }
 }
+
+// A request path is a concrete path, not a pattern: '*' and ':name' segments in the
+// request must be matched literally, never as wildcards or parameters.
+ASYNC_TEST_CASE("Request path segments are not treated as patterns") {
+    httc::Router router;
+    httc::Request req;
+    req.method = "GET";
+    int called = 0;
+
+    SUBCASE("Static route") {
+        router.route("/admin", [&](const httc::Request&, httc::Response&) -> awaitable<void> {
+            called++;
+            co_return;
+        });
+
+        SUBCASE("':' segment") {
+            req.uri = *httc::URI::parse("/:x");
+        }
+        SUBCASE("'*' segment") {
+            req.uri = *httc::URI::parse("/*");
+        }
+        SUBCASE("Percent-encoded '*' segment") {
+            req.uri = *httc::URI::parse("/%2A");
+        }
+
+        auto res = co_await get_response(router, req);
+        CHECK(res.status.code == 404);
+        CHECK(called == 0);
+    }
+
+    // Before the fix this reads past the end of the request's path segments while
+    // extracting ':id' (heap-buffer-overflow under ASan, undefined behavior otherwise).
+    SUBCASE("Longer parameterized route") {
+        router.route("/users/:id", [&](const httc::Request&, httc::Response&) -> awaitable<void> {
+            called++;
+            co_return;
+        });
+        req.uri = *httc::URI::parse("/*");
+
+        auto res = co_await get_response(router, req);
+        CHECK(res.status.code == 404);
+        CHECK(called == 0);
+        CHECK(req.path_params.empty());
+    }
+}

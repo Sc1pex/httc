@@ -22,7 +22,14 @@ public:
     [[nodiscard]] static URI root();
     [[nodiscard]] static std::optional<URI> parse(std::string_view url_decoded);
 
+    // Symmetric match between two route patterns, used to detect overlapping routes.
+    // ':param' and '*' segments are special on both sides.
     [[nodiscard]] URIMatch match(const URI& other) const;
+
+    // Match this route pattern against a concrete request URI. Only this URI's ':param' and
+    // '*' segments are special; the request's segments are always compared literally.
+    // A non-NO_MATCH result guarantees the request has a segment for every ':param'.
+    [[nodiscard]] URIMatch match_request(const URI& request) const;
 
     [[nodiscard]] const std::vector<std::string>& paths() const;
     [[nodiscard]] const std::vector<std::pair<std::string, std::string>>& query() const;

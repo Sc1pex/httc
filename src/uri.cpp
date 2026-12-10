@@ -177,6 +177,40 @@ URIMatch URI::match(const URI& other) const {
     return URIMatch::FULL_MATCH;
 }
 
+URIMatch URI::match_request(const URI& request) const {
+    const auto& pattern = m_paths;
+    const auto& req = request.m_paths;
+    bool has_param = false;
+
+    for (std::size_t i = 0; i < pattern.size(); i++) {
+        const auto& seg = pattern[i];
+
+        // '*' is only allowed as the last segment, and matches any (possibly empty) rest
+        // of the request: '/a/*' matches '/a', '/a/' and '/a/b/c'.
+        if (seg == "*") {
+            return URIMatch::WILD_MATCH;
+        }
+        if (i >= req.size()) {
+            return URIMatch::NO_MATCH;
+        }
+        if (seg.starts_with(':')) {
+            if (req[i].empty()) {
+                return URIMatch::NO_MATCH;
+            }
+            has_param = true;
+            continue;
+        }
+        if (seg != req[i]) {
+            return URIMatch::NO_MATCH;
+        }
+    }
+
+    if (pattern.size() != req.size()) {
+        return URIMatch::NO_MATCH;
+    }
+    return has_param ? URIMatch::PARAM_MATCH : URIMatch::FULL_MATCH;
+}
+
 std::string URI::to_string() const {
     return std::format("{}", *this);
 }
