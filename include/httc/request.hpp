@@ -41,9 +41,8 @@ public:
 
     // The method from the request line, before any rewrite by the router. Equal to `method`
     // unless the router rewrote it.
-    // TODO: placeholder until the router records rewrites; always returns `method`.
     [[nodiscard]] const std::string& original_method() const {
-        return method;
+        return m_original_method ? *m_original_method : method;
     }
 
     asio::any_io_executor thread_pool_executor() const {
@@ -61,6 +60,8 @@ private:
     // NOLINTNEXTLINE(modernize-avoid-c-arrays,cppcoreguidelines-avoid-c-arrays)
     std::unique_ptr<char[]> m_raw_headers;
     std::optional<asio::any_io_executor> m_thread_pool_executor;
+    // Set only when the router rewrites `method`.
+    std::optional<std::string> m_original_method;
 
     friend asio::awaitable<void> handle_conn(
         asio::ip::tcp::socket socket, std::shared_ptr<Router> router, ServerConfig cfg,
@@ -69,6 +70,7 @@ private:
 
     template<Reader R>
     friend class RequestParser;
+    friend class Router;
 };
 
 }
