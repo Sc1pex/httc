@@ -262,7 +262,9 @@ asio::awaitable<std::optional<RequestParserError>> RequestParser<R>::parse_heade
 
 template<Reader R>
 asio::awaitable<std::optional<RequestParserError>> RequestParser<R>::parse_chunked_trailers() {
-    while (!m_view.empty()) {
+    // Loop until the empty line that ends the trailers. pull_until reads more data whenever
+    // the buffer holds no complete line, including when it is empty.
+    while (true) {
         auto crlf_res = co_await pull_until("\r\n", m_max_headers_size);
         if (!crlf_res.has_value()) {
             co_return crlf_res.error();
@@ -285,8 +287,6 @@ asio::awaitable<std::optional<RequestParserError>> RequestParser<R>::parse_chunk
             co_return result;
         }
     }
-
-    co_return std::nullopt;
 }
 
 template<Reader R>
