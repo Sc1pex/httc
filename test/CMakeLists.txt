@@ -8,6 +8,7 @@ target_sources(unit_tests PRIVATE
     request_parser.cpp
     response.cpp
     router.cpp
+    server.cpp
     status.cpp
     uri.cpp
 )

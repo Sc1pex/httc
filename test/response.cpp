@@ -147,3 +147,51 @@ ASYNC_TEST_CASE("Response - Cookies with various body types") {
         co_await stream.write("Fixed");
     }
 }
+
+// A response to HEAD has the same head as the GET response would, but never a body
+// (RFC 9110 section 9.3.2), however the handler produces it.
+ASYNC_TEST_CASE("Response - HEAD has no body") {
+    MockWriter writer;
+    Response res(writer, true);
+
+    auto body_after_head = [&]() {
+        auto end = writer.output.find("\r\n\r\n");
+        REQUIRE(end != std::string::npos);
+        return writer.output.substr(end + 4);
+    };
+
+    SUBCASE("Buffered body") {
+        res.set_body("Hello World");
+        co_await res.send();
+
+        CHECK(writer.output.find("Content-Length: 11\r\n") != std::string::npos);
+        CHECK(body_after_head() == "");
+    }
+
+    SUBCASE("Fixed stream") {
+        auto stream = co_await res.send_fixed(11);
+        co_await stream.write("Hello World");
+        co_await res.send();
+
+        CHECK(writer.output.find("Content-Length: 11\r\n") != std::string::npos);
+        CHECK(body_after_head() == "");
+    }
+
+    SUBCASE("Chunked stream") {
+        auto stream = co_await res.send_chunked();
+        co_await stream.write("Hello World");
+        co_await stream.end();
+        co_await res.send();
+
+        CHECK(writer.output.find("Transfer-Encoding: chunked\r\n") != std::string::npos);
+        CHECK(body_after_head() == "");
+    }
+
+    SUBCASE("Chunked stream ended by send()") {
+        auto stream = co_await res.send_chunked();
+        co_await stream.write("Hello World");
+        co_await res.send();
+
+        CHECK(body_after_head() == "");
+    }
+}
