@@ -425,3 +425,59 @@ ASYNC_TEST_CASE("Middleware") {
         REQUIRE(call_order[3] == 5);
     }
 }
+
+// When a HEAD request falls back to a GET handler, the router rewrites the method to GET, so
+// checks written for GET also cover HEAD. original_method() still reports what the client
+// sent, and equals `method` whenever no rewrite happened.
+ASYNC_TEST_CASE("Original method is kept when HEAD falls back to GET") {
+    httc::Router router;
+    std::string seen_method;
+    std::string seen_original;
+    auto record = [&](const httc::Request& req, httc::Response&) -> awaitable<void> {
+        seen_method = req.method;
+        seen_original = req.original_method();
+        co_return;
+    };
+
+    router.route("/get-only", methods::get(record));
+    router.route("/explicit-head", httc::MethodWrapper<"GET", "HEAD">(record));
+    router.route("/any-method", record);
+
+    auto send = [&](std::string method, std::string_view path) -> awaitable<void> {
+        httc::Request req;
+        req.method = std::move(method);
+        req.uri = *httc::URI::parse(path);
+        auto res = co_await get_response(router, req);
+        CHECK(res.status.code == 200);
+    };
+
+    SUBCASE("HEAD to a GET-only route") {
+        co_await send("HEAD", "/get-only");
+        CHECK(seen_method == "GET");
+        CHECK(seen_original == "HEAD");
+    }
+
+    SUBCASE("GET to a GET-only route") {
+        co_await send("GET", "/get-only");
+        CHECK(seen_method == "GET");
+        CHECK(seen_original == "GET");
+    }
+
+    SUBCASE("HEAD to a route with its own HEAD handler") {
+        co_await send("HEAD", "/explicit-head");
+        CHECK(seen_method == "HEAD");
+        CHECK(seen_original == "HEAD");
+    }
+
+    SUBCASE("HEAD to a route for any method") {
+        co_await send("HEAD", "/any-method");
+        CHECK(seen_method == "HEAD");
+        CHECK(seen_original == "HEAD");
+    }
+
+    SUBCASE("Request built by hand") {
+        httc::Request req;
+        req.method = "POST";
+        CHECK(req.original_method() == "POST");
+    }
+}

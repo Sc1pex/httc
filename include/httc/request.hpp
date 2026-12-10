@@ -25,6 +25,9 @@ public:
     Request& operator=(Request&&) noexcept = default;
     ~Request() = default;
 
+    // The method this request was dispatched as. The router rewrites HEAD to GET when it
+    // falls back to a GET handler, so this can differ from what the client sent; use
+    // original_method() for that, e.g. for logging or forwarding the request.
     std::string method;
     URI uri;
     std::string body;
@@ -35,6 +38,13 @@ public:
 
     std::string wildcard_path;
     std::unordered_map<std::string, std::string> path_params;
+
+    // The method from the request line, before any rewrite by the router. Equal to `method`
+    // unless the router rewrote it.
+    // TODO: placeholder until the router records rewrites; always returns `method`.
+    [[nodiscard]] const std::string& original_method() const {
+        return method;
+    }
 
     asio::any_io_executor thread_pool_executor() const {
         if (!m_thread_pool_executor) {
