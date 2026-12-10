@@ -1,6 +1,7 @@
 #pragma once
 
 #include <asio.hpp>
+#include <cctype>
 #include <charconv>
 #include <expected>
 #include <functional>
@@ -337,6 +338,20 @@ asio::awaitable<std::optional<RequestParserError>>
             co_return add_cookies(value);
         }
 
+        // Conflicting Content-Length values make the message length ambiguous (RFC 9110
+        // section 8.6), so reject them instead of letting the last one win. Repeated identical
+        // values are allowed.
+        auto is_content_length =
+            std::ranges::equal(name, std::string_view("content-length"), [](char a, char b) {
+                return std::tolower(static_cast<unsigned char>(a)) == b;
+            });
+        if (is_content_length) {
+            auto existing = m_req.headers.get_one(name);
+            if (existing.has_value() && *existing != value) {
+                co_return RequestParserError::INVALID_HEADER;
+            }
+        }
+
         // Header lines point into m_req.m_raw_headers, which lives as long as the request.
         m_req.headers.set_view(name, value);
     } catch (const std::invalid_argument& e) {
@@ -379,11 +394,12 @@ asio::awaitable<std::optional<RequestParserError>> RequestParser<R>::parse_body_
     auto content_length_sv = *m_req.headers.get_one("Content-Length");
     std::size_t content_length = 0;
 
-    auto res = std::from_chars(
-        content_length_sv.data(), content_length_sv.data() + content_length_sv.size(),
-        content_length
-    );
-    if (res.ec != std::errc()) {
+    // Content-Length = 1*DIGIT (RFC 9110 section 8.6). from_chars only accepts digits, but stops
+    // at the first non-digit, so also require that it consumed the whole value: otherwise
+    // "3abc" or "0x3" would be read as a prefix.
+    const char* cl_end = content_length_sv.data() + content_length_sv.size();
+    auto res = std::from_chars(content_length_sv.data(), cl_end, content_length);
+    if (res.ec != std::errc() || res.ptr != cl_end) {
         co_return RequestParserError::INVALID_HEADER;
     }
     if (content_length > m_max_body_size) {
@@ -415,9 +431,19 @@ asio::awaitable<std::optional<RequestParserError>> RequestParser<R>::parse_body_
 
     std::string_view size_line = m_view.substr(0, crlf);
     std::size_t chunk_size = 0;
-    auto res =
-        std::from_chars(size_line.data(), size_line.data() + size_line.size(), chunk_size, 16);
+    const char* size_end = size_line.data() + size_line.size();
+    auto res = std::from_chars(size_line.data(), size_end, chunk_size, 16);
     if (res.ec != std::errc()) {
+        co_return RequestParserError::INVALID_CHUNK_ENCODING;
+    }
+
+    // chunk-size = 1*HEXDIG, optionally followed by chunk extensions, which start with ";"
+    // after optional whitespace (RFC 9112 section 7.1.1). Extensions are ignored.
+    std::string_view rest(res.ptr, static_cast<std::size_t>(size_end - res.ptr));
+    while (!rest.empty() && (rest.front() == ' ' || rest.front() == '\t')) {
+        rest.remove_prefix(1);
+    }
+    if (res.ptr != size_end && !rest.starts_with(';')) {
         co_return RequestParserError::INVALID_CHUNK_ENCODING;
     }
     if (chunk_size > m_max_body_size || m_req.body.size() + chunk_size > m_max_body_size) {
