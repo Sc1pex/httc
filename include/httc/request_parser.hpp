@@ -66,7 +66,12 @@ private:
 
     void advance_view(std::size_t n);
 
-    std::optional<RequestParserError> add_cookies(std::string_view cookie_value);
+    void add_cookies(std::string_view cookie_value);
+
+    // Case-insensitive comparison of a field name against a lowercase name.
+    static bool field_name_is(std::string_view name, std::string_view lowercase_name);
+    // Strip leading and trailing spaces and tabs.
+    static std::string_view trim_ows(std::string_view str);
 
     asio::awaitable<std::expected<std::size_t, RequestParserError>> pull_until(
         std::string_view chars, std::size_t max_size,
@@ -330,22 +335,19 @@ asio::awaitable<std::optional<RequestParserError>>
             co_return std::nullopt;
         }
 
-        if (name == "Cookie") {
+        if (field_name_is(name, "cookie")) {
             if (!valid_header_value(value)) {
                 co_return RequestParserError::INVALID_HEADER;
             }
 
-            co_return add_cookies(value);
+            add_cookies(value);
+            co_return std::nullopt;
         }
 
         // Conflicting Content-Length values make the message length ambiguous (RFC 9110
         // section 8.6), so reject them instead of letting the last one win. Repeated identical
         // values are allowed.
-        auto is_content_length =
-            std::ranges::equal(name, std::string_view("content-length"), [](char a, char b) {
-                return std::tolower(static_cast<unsigned char>(a)) == b;
-            });
-        if (is_content_length) {
+        if (field_name_is(name, "content-length")) {
             auto existing = m_req.headers.get_one(name);
             if (existing.has_value() && *existing != value) {
                 co_return RequestParserError::INVALID_HEADER;
@@ -509,38 +511,52 @@ void RequestParser<R>::advance_view(std::size_t n) {
     m_view = std::string_view(m_buffer.data() + m_view_start, m_buffer.size() - m_view_start);
 }
 
+// Parse a Cookie header value (RFC 6265 section 4.2.1) into m_req.cookies.
+// Clients do not always follow the "name=value; name=value" grammar exactly, and one odd pair
+// should not fail the whole request, so this is lenient: pairs may be separated by ";" with
+// any whitespace, empty pairs are ignored, and pairs that have no "=" (nameless cookies, which
+// cannot be looked up by name) or whose name is not a token are skipped. Values are kept
+// verbatim, including surrounding double quotes, which are part of the value.
 template<Reader R>
-std::optional<RequestParserError> RequestParser<R>::add_cookies(std::string_view cookie_value) {
-    for (;;) {
+void RequestParser<R>::add_cookies(std::string_view cookie_value) {
+    while (!cookie_value.empty()) {
         auto semicolon_pos = cookie_value.find(';');
-        std::string_view cookie_pair;
-        if (semicolon_pos == std::string::npos) {
-            cookie_pair = cookie_value;
-            cookie_value = "";
-        } else {
-            cookie_pair = cookie_value.substr(0, semicolon_pos);
-            // Skip semicolon and space
-            cookie_value = cookie_value.substr(semicolon_pos + 2);
-        }
+        auto cookie_pair = trim_ows(cookie_value.substr(0, semicolon_pos));
+        cookie_value = semicolon_pos == std::string_view::npos
+                           ? std::string_view{}
+                           : cookie_value.substr(semicolon_pos + 1);
 
         auto equal_pos = cookie_pair.find('=');
-        if (equal_pos == std::string::npos) {
-            return RequestParserError::INVALID_HEADER;
+        if (equal_pos == std::string_view::npos) {
+            continue;
         }
 
-        std::string_view name = cookie_pair.substr(0, equal_pos);
-        std::string_view value = cookie_pair.substr(equal_pos + 1);
-
-        if (!valid_token(name) || !valid_cookie_value(value)) {
-            return RequestParserError::INVALID_HEADER;
+        auto name = trim_ows(cookie_pair.substr(0, equal_pos));
+        auto value = trim_ows(cookie_pair.substr(equal_pos + 1));
+        if (!valid_token(name)) {
+            continue;
         }
 
         m_req.cookies.emplace(name, value);
-
-        if (cookie_value.empty()) {
-            return std::nullopt;
-        }
     }
+}
+
+template<Reader R>
+bool RequestParser<R>::field_name_is(std::string_view name, std::string_view lowercase_name) {
+    return std::ranges::equal(name, lowercase_name, [](char a, char b) {
+        return std::tolower(static_cast<unsigned char>(a)) == b;
+    });
+}
+
+template<Reader R>
+std::string_view RequestParser<R>::trim_ows(std::string_view str) {
+    while (!str.empty() && (str.front() == ' ' || str.front() == '\t')) {
+        str.remove_prefix(1);
+    }
+    while (!str.empty() && (str.back() == ' ' || str.back() == '\t')) {
+        str.remove_suffix(1);
+    }
+    return str;
 }
 
 template<Reader R>
