@@ -20,4 +20,5 @@ set_target_properties(unit_tests PROPERTIES UNITY_BUILD OFF)
 
 list(APPEND CMAKE_MODULE_PATH "${doctest_SOURCE_DIR}/scripts/cmake")
 include(doctest)
-doctest_discover_tests(unit_tests)
+# Fail hanging tests quickly instead of waiting for the 1500s CTest default.
+doctest_discover_tests(unit_tests PROPERTIES TIMEOUT 30)

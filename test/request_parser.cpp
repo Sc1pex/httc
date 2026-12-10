@@ -696,3 +696,46 @@ ASYNC_TEST_CASE("Cookies") {
         REQUIRE(cookies.at("lang") == "en");
     }
 }
+
+// Before the fix, the parser spun forever without yielding when the read buffer ran out
+// right after a complete trailer line, instead of pulling more data.
+// Trailer values are not checked here: they are stored as views into the parser's read
+// buffer, which is reallocated by the later reads in this test (a separate bug).
+ASYNC_TEST_CASE("Chunked trailers split across reads") {
+    const std::string request =
+        "POST /submit HTTP/1.1\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n"
+        "5\r\n"
+        "Hello\r\n"
+        "0\r\n"
+        "Trailer-Header: TrailerValue\r\n"
+        "\r\n";
+
+    auto check_request = [](const std::optional<httc::ParseResult>& result) {
+        REQUIRE(result.has_value());
+        REQUIRE(result->has_value());
+        const auto& req = result->value();
+        CHECK(req.body == "Hello");
+        CHECK(req.trailers.size() == 1);
+    };
+
+    SUBCASE("Split after trailer line") {
+        auto reader = StringArrayReader{};
+        httc::RequestParser parser{ MAX_HEADER_SIZE, MAX_BODY_SIZE, reader };
+
+        auto split = request.find("TrailerValue\r\n") + std::string_view("TrailerValue\r\n").size();
+        reader.set_data({ request.substr(0, split), request.substr(split) });
+
+        check_request(co_await parser.next());
+    }
+
+    SUBCASE("Byte by byte") {
+        auto reader = StringByteReader{};
+        httc::RequestParser parser{ MAX_HEADER_SIZE, MAX_BODY_SIZE, reader };
+        reader.set_data(request);
+
+        check_request(co_await parser.next());
+        CHECK(reader.is_eof());
+    }
+}
