@@ -699,8 +699,6 @@ ASYNC_TEST_CASE("Cookies") {
 
 // Before the fix, the parser spun forever without yielding when the read buffer ran out
 // right after a complete trailer line, instead of pulling more data.
-// Trailer values are not checked here: they are stored as views into the parser's read
-// buffer, which is reallocated by the later reads in this test (a separate bug).
 ASYNC_TEST_CASE("Chunked trailers split across reads") {
     const std::string request =
         "POST /submit HTTP/1.1\r\n"
@@ -717,7 +715,9 @@ ASYNC_TEST_CASE("Chunked trailers split across reads") {
         REQUIRE(result->has_value());
         const auto& req = result->value();
         CHECK(req.body == "Hello");
-        CHECK(req.trailers.size() == 1);
+        auto trailer = req.trailers.get_one("Trailer-Header");
+        REQUIRE(trailer.has_value());
+        CHECK(trailer.value() == "TrailerValue");
     };
 
     SUBCASE("Split after trailer line") {
