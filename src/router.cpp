@@ -128,6 +128,11 @@ asio::awaitable<void> Router::handle(Request& req, Response& res) const {
             } else if (m->global_handler.has_value()) {
                 co_return co_await run_handler(*m->global_handler, m->path, req, res);
             } else if (req.method == "HEAD" && m->method_handlers.contains("GET")) {
+                // Dispatch as GET, so checks written for GET also cover HEAD, but keep what
+                // the client sent available through original_method().
+                if (!req.m_original_method) {
+                    req.m_original_method = req.method;
+                }
                 req.method = "GET";
                 co_return co_await run_handler(m->method_handlers.at("GET"), m->path, req, res);
             } else if (req.method == "OPTIONS") {

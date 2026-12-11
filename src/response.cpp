@@ -74,8 +74,9 @@ asio::awaitable<Response::FixedStream> Response::send_fixed(std::size_t content_
 }
 
 asio::awaitable<void> Response::ChunkedStream::write(std::string_view chunk) {
-    if (chunk.empty()) {
-        // Do not write empty chunks because that indicates the end of the stream
+    // Do not write empty chunks because that indicates the end of the stream.
+    // A HEAD response has no body, so its chunks are dropped.
+    if (chunk.empty() || m_parent.get().m_head) {
         co_return;
     }
 
@@ -92,10 +93,17 @@ asio::awaitable<void> Response::ChunkedStream::write(std::string_view chunk) {
 
 asio::awaitable<void> Response::ChunkedStream::end() {
     m_parent.get().m_state = State::Sent;
+    if (m_parent.get().m_head) {
+        co_return;
+    }
     co_return co_await m_parent.get().write_to_writer({ asio::buffer("0\r\n\r\n", 5) });
 }
 
 asio::awaitable<void> Response::FixedStream::write(std::string_view data) {
+    // A HEAD response has no body: the head already carries the Content-Length.
+    if (m_parent.get().m_head) {
+        co_return;
+    }
     co_return co_await m_parent.get().write_to_writer({ asio::buffer(data) });
 }
 
@@ -106,7 +114,10 @@ awaitable<void> Response::send() {
         break;
 
     case State::StreamChunk:
-        // Send the last close
+        // Send the last chunk, unless this is a HEAD response, which has no body
+        if (m_head) {
+            co_return;
+        }
         co_return co_await write_to_writer({ asio::buffer("0\r\n\r\n", 5) });
 
     case State::StreamFixed:

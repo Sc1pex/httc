@@ -80,6 +80,11 @@ asio::awaitable<void> serve_file(const std::filesystem::path& path, Response& re
 
     auto stream = co_await res.send_fixed(size);
 
+    // A HEAD response gets the same head as GET, but no body: skip reading the file.
+    if (res.is_head()) {
+        co_return;
+    }
+
     while (bytes_remaining > 0) {
         std::size_t to_read = std::min(buffer_size, bytes_remaining);
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <asio.hpp>
+#include <cctype>
 #include <charconv>
 #include <expected>
 #include <functional>
@@ -46,6 +47,12 @@ private:
         PARSE_COMPLETE,
     };
 
+    // Which section of the message a field line belongs to.
+    enum class FieldSection : uint8_t {
+        HEADERS,
+        TRAILERS,
+    };
+
     asio::awaitable<std::optional<RequestParserError>> parse_request_line();
     asio::awaitable<std::optional<RequestParserError>> parse_headers();
     asio::awaitable<std::optional<RequestParserError>> prepare_parse_body();
@@ -59,7 +66,12 @@ private:
 
     void advance_view(std::size_t n);
 
-    std::optional<RequestParserError> add_cookies(std::string_view cookie_value);
+    void add_cookies(std::string_view cookie_value);
+
+    // Case-insensitive comparison of a field name against a lowercase name.
+    static bool field_name_is(std::string_view name, std::string_view lowercase_name);
+    // Strip leading and trailing spaces and tabs.
+    static std::string_view trim_ows(std::string_view str);
 
     asio::awaitable<std::expected<std::size_t, RequestParserError>> pull_until(
         std::string_view chars, std::size_t max_size,
@@ -67,7 +79,7 @@ private:
     );
 
     asio::awaitable<std::optional<RequestParserError>>
-        parse_header(std::string_view header_line, Headers& target);
+        parse_header(std::string_view header_line, FieldSection section);
 
     Request m_req;
     State m_state;
@@ -252,7 +264,7 @@ asio::awaitable<std::optional<RequestParserError>> RequestParser<R>::parse_heade
             co_return co_await prepare_parse_body();
         }
 
-        auto result = co_await parse_header(header_lines, m_req.headers);
+        auto result = co_await parse_header(header_lines, FieldSection::HEADERS);
 
         if (result.has_value()) {
             co_return result;
@@ -262,7 +274,9 @@ asio::awaitable<std::optional<RequestParserError>> RequestParser<R>::parse_heade
 
 template<Reader R>
 asio::awaitable<std::optional<RequestParserError>> RequestParser<R>::parse_chunked_trailers() {
-    while (!m_view.empty()) {
+    // Loop until the empty line that ends the trailers. pull_until reads more data whenever
+    // the buffer holds no complete line, including when it is empty.
+    while (true) {
         auto crlf_res = co_await pull_until("\r\n", m_max_headers_size);
         if (!crlf_res.has_value()) {
             co_return crlf_res.error();
@@ -278,20 +292,18 @@ asio::awaitable<std::optional<RequestParserError>> RequestParser<R>::parse_chunk
             co_return std::nullopt;
         }
 
-        auto result = co_await parse_header(header_line, m_req.trailers);
+        auto result = co_await parse_header(header_line, FieldSection::TRAILERS);
         advance_view(crlf + 2);
 
         if (result.has_value()) {
             co_return result;
         }
     }
-
-    co_return std::nullopt;
 }
 
 template<Reader R>
 asio::awaitable<std::optional<RequestParserError>>
-    RequestParser<R>::parse_header(std::string_view header_line, Headers& target) {
+    RequestParser<R>::parse_header(std::string_view header_line, FieldSection section) {
     auto colon_pos = header_line.find(':');
     if (colon_pos == std::string::npos) {
         co_return RequestParserError::INVALID_HEADER;
@@ -314,16 +326,36 @@ asio::awaitable<std::optional<RequestParserError>>
         value.remove_suffix(1);
     }
 
-    if (name == "Cookie") {
-        if (!valid_header_value(value)) {
-            co_return RequestParserError::INVALID_HEADER;
+    try {
+        if (section == FieldSection::TRAILERS) {
+            // Trailer lines live in the read buffer, which is reused for later reads, so they
+            // are copied. They are also never merged into header-derived data such as cookies
+            // (RFC 9110 section 6.5.1): a Cookie trailer stays a plain trailer field.
+            m_req.trailers.set(name, value);
+            co_return std::nullopt;
         }
 
-        co_return add_cookies(value);
-    }
+        if (field_name_is(name, "cookie")) {
+            if (!valid_header_value(value)) {
+                co_return RequestParserError::INVALID_HEADER;
+            }
 
-    try {
-        target.set_view(name, value);
+            add_cookies(value);
+            co_return std::nullopt;
+        }
+
+        // Conflicting Content-Length values make the message length ambiguous (RFC 9110
+        // section 8.6), so reject them instead of letting the last one win. Repeated identical
+        // values are allowed.
+        if (field_name_is(name, "content-length")) {
+            auto existing = m_req.headers.get_one(name);
+            if (existing.has_value() && *existing != value) {
+                co_return RequestParserError::INVALID_HEADER;
+            }
+        }
+
+        // Header lines point into m_req.m_raw_headers, which lives as long as the request.
+        m_req.headers.set_view(name, value);
     } catch (const std::invalid_argument& e) {
         co_return RequestParserError::INVALID_HEADER;
     }
@@ -364,11 +396,14 @@ asio::awaitable<std::optional<RequestParserError>> RequestParser<R>::parse_body_
     auto content_length_sv = *m_req.headers.get_one("Content-Length");
     std::size_t content_length = 0;
 
+    // Content-Length = 1*DIGIT (RFC 9110 section 8.6). from_chars only accepts digits, but stops
+    // at the first non-digit, so also require that it consumed the whole value: otherwise
+    // "3abc" or "0x3" would be read as a prefix.
     auto res = std::from_chars(
         content_length_sv.data(), content_length_sv.data() + content_length_sv.size(),
         content_length
     );
-    if (res.ec != std::errc()) {
+    if (res.ec != std::errc() || res.ptr != content_length_sv.data() + content_length_sv.size()) {
         co_return RequestParserError::INVALID_HEADER;
     }
     if (content_length > m_max_body_size) {
@@ -402,7 +437,18 @@ asio::awaitable<std::optional<RequestParserError>> RequestParser<R>::parse_body_
     std::size_t chunk_size = 0;
     auto res =
         std::from_chars(size_line.data(), size_line.data() + size_line.size(), chunk_size, 16);
+    const char* size_end = size_line.data() + size_line.size();
     if (res.ec != std::errc()) {
+        co_return RequestParserError::INVALID_CHUNK_ENCODING;
+    }
+
+    // chunk-size = 1*HEXDIG, optionally followed by chunk extensions, which start with ";"
+    // after optional whitespace (RFC 9112 section 7.1.1). Extensions are ignored.
+    std::string_view rest(res.ptr, static_cast<std::size_t>(size_end - res.ptr));
+    while (!rest.empty() && (rest.front() == ' ' || rest.front() == '\t')) {
+        rest.remove_prefix(1);
+    }
+    if (res.ptr != size_end && !rest.starts_with(';')) {
         co_return RequestParserError::INVALID_CHUNK_ENCODING;
     }
     if (chunk_size > m_max_body_size || m_req.body.size() + chunk_size > m_max_body_size) {
@@ -468,38 +514,52 @@ void RequestParser<R>::advance_view(std::size_t n) {
     m_view = std::string_view(m_buffer.data() + m_view_start, m_buffer.size() - m_view_start);
 }
 
+// Parse a Cookie header value (RFC 6265 section 4.2.1) into m_req.cookies.
+// Clients do not always follow the "name=value; name=value" grammar exactly, and one odd pair
+// should not fail the whole request, so this is lenient: pairs may be separated by ";" with
+// any whitespace, empty pairs are ignored, and pairs that have no "=" (nameless cookies, which
+// cannot be looked up by name) or whose name is not a token are skipped. Values are kept
+// verbatim, including surrounding double quotes, which are part of the value.
 template<Reader R>
-std::optional<RequestParserError> RequestParser<R>::add_cookies(std::string_view cookie_value) {
-    for (;;) {
+void RequestParser<R>::add_cookies(std::string_view cookie_value) {
+    while (!cookie_value.empty()) {
         auto semicolon_pos = cookie_value.find(';');
-        std::string_view cookie_pair;
-        if (semicolon_pos == std::string::npos) {
-            cookie_pair = cookie_value;
-            cookie_value = "";
-        } else {
-            cookie_pair = cookie_value.substr(0, semicolon_pos);
-            // Skip semicolon and space
-            cookie_value = cookie_value.substr(semicolon_pos + 2);
-        }
+        auto cookie_pair = trim_ows(cookie_value.substr(0, semicolon_pos));
+        cookie_value = semicolon_pos == std::string_view::npos
+                           ? std::string_view{}
+                           : cookie_value.substr(semicolon_pos + 1);
 
         auto equal_pos = cookie_pair.find('=');
-        if (equal_pos == std::string::npos) {
-            return RequestParserError::INVALID_HEADER;
+        if (equal_pos == std::string_view::npos) {
+            continue;
         }
 
-        std::string_view name = cookie_pair.substr(0, equal_pos);
-        std::string_view value = cookie_pair.substr(equal_pos + 1);
-
-        if (!valid_token(name) || !valid_cookie_value(value)) {
-            return RequestParserError::INVALID_HEADER;
+        auto name = trim_ows(cookie_pair.substr(0, equal_pos));
+        auto value = trim_ows(cookie_pair.substr(equal_pos + 1));
+        if (!valid_token(name)) {
+            continue;
         }
 
         m_req.cookies.emplace(name, value);
-
-        if (cookie_value.empty()) {
-            return std::nullopt;
-        }
     }
+}
+
+template<Reader R>
+bool RequestParser<R>::field_name_is(std::string_view name, std::string_view lowercase_name) {
+    return std::ranges::equal(name, lowercase_name, [](char a, char b) {
+        return std::tolower(static_cast<unsigned char>(a)) == b;
+    });
+}
+
+template<Reader R>
+std::string_view RequestParser<R>::trim_ows(std::string_view str) {
+    while (!str.empty() && (str.front() == ' ' || str.front() == '\t')) {
+        str.remove_prefix(1);
+    }
+    while (!str.empty() && (str.back() == ' ' || str.back() == '\t')) {
+        str.remove_suffix(1);
+    }
+    return str;
 }
 
 template<Reader R>

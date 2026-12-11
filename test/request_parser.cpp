@@ -696,3 +696,316 @@ ASYNC_TEST_CASE("Cookies") {
         REQUIRE(cookies.at("lang") == "en");
     }
 }
+
+// Before the fix, the parser spun forever without yielding when the read buffer ran out
+// right after a complete trailer line, instead of pulling more data.
+ASYNC_TEST_CASE("Chunked trailers split across reads") {
+    const std::string request = "POST /submit HTTP/1.1\r\n"
+                                "Transfer-Encoding: chunked\r\n"
+                                "\r\n"
+                                "5\r\n"
+                                "Hello\r\n"
+                                "0\r\n"
+                                "Trailer-Header: TrailerValue\r\n"
+                                "\r\n";
+
+    auto check_request = [](const std::optional<httc::ParseResult>& result) {
+        REQUIRE(result.has_value());
+        REQUIRE(result->has_value());
+        const auto& req = result->value();
+        CHECK(req.body == "Hello");
+        auto trailer = req.trailers.get_one("Trailer-Header");
+        REQUIRE(trailer.has_value());
+        CHECK(trailer.value() == "TrailerValue");
+    };
+
+    SUBCASE("Split after trailer line") {
+        auto reader = StringArrayReader{};
+        httc::RequestParser parser{ MAX_HEADER_SIZE, MAX_BODY_SIZE, reader };
+
+        auto split = request.find("TrailerValue\r\n") + std::string_view("TrailerValue\r\n").size();
+        reader.set_data({ request.substr(0, split), request.substr(split) });
+
+        check_request(co_await parser.next());
+    }
+
+    SUBCASE("Byte by byte") {
+        auto reader = StringByteReader{};
+        httc::RequestParser parser{ MAX_HEADER_SIZE, MAX_BODY_SIZE, reader };
+        reader.set_data(request);
+
+        check_request(co_await parser.next());
+        CHECK(reader.is_eof());
+    }
+}
+
+// Trailers must stay valid for as long as the Request they belong to, independent of the
+// parser that produced it, like regular headers do.
+ASYNC_TEST_CASE("Trailers outlive the parser buffer") {
+    const std::string chunked_request = "POST /submit HTTP/1.1\r\n"
+                                        "Transfer-Encoding: chunked\r\n"
+                                        "\r\n"
+                                        "5\r\n"
+                                        "Hello\r\n"
+                                        "0\r\n"
+                                        "Trailer-Header: TrailerValue\r\n"
+                                        "\r\n";
+
+    auto check_trailer = [](const httc::Request& req) {
+        auto trailer = req.trailers.get_one("Trailer-Header");
+        REQUIRE(trailer.has_value());
+        CHECK(trailer.value() == "TrailerValue");
+    };
+
+    SUBCASE("After parsing the next pipelined request") {
+        auto reader = StringArrayReader{};
+        httc::RequestParser parser{ MAX_HEADER_SIZE, MAX_BODY_SIZE, reader };
+        // Same length as the first request, so it is read into the same bytes of the parser's
+        // buffer and overwrites the trailer's old location in place.
+        const std::string prefix = "GET /";
+        const std::string suffix = " HTTP/1.1\r\n\r\n";
+        const std::string next_request =
+            prefix + std::string(chunked_request.size() - prefix.size() - suffix.size(), 'x')
+            + suffix;
+        REQUIRE(next_request.size() == chunked_request.size());
+        reader.set_data({ chunked_request, next_request });
+
+        auto first = co_await parser.next();
+        REQUIRE(first.has_value());
+        REQUIRE(first->has_value());
+        check_trailer(first->value());
+
+        auto second = co_await parser.next();
+        REQUIRE(second.has_value());
+        REQUIRE(second->has_value());
+        check_trailer(first->value());
+    }
+
+    SUBCASE("After the parser is destroyed") {
+        std::optional<httc::Request> req;
+        {
+            auto reader = StringReader{};
+            httc::RequestParser parser{ MAX_HEADER_SIZE, MAX_BODY_SIZE, reader };
+            reader.set_data(chunked_request);
+
+            auto result = co_await parser.next();
+            REQUIRE(result.has_value());
+            REQUIRE(result->has_value());
+            req = std::move(result->value());
+        }
+        check_trailer(*req);
+    }
+}
+
+// A Cookie trailer is an ordinary trailer field: it must not be merged into the request's
+// cookies (RFC 9110 section 6.5.1), matching Go net/http and hyper.
+ASYNC_TEST_CASE("Cookie trailers are kept as trailers") {
+    auto reader = StringReader{};
+    httc::RequestParser parser{ MAX_HEADER_SIZE, MAX_BODY_SIZE, reader };
+    reader.set_data(
+        "POST /submit HTTP/1.1\r\n"
+        "Cookie: a=from_header\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n"
+        "5\r\n"
+        "Hello\r\n"
+        "0\r\n"
+        "Cookie: a=from_trailer; session=from_trailer\r\n"
+        "\r\n"
+    );
+
+    auto result = co_await parser.next();
+    REQUIRE(result.has_value());
+    REQUIRE(result->has_value());
+    const auto& req = result->value();
+
+    CHECK(req.cookies.size() == 1);
+    CHECK(req.cookies.contains("a"));
+    CHECK(req.cookies.at("a") == "from_header");
+    CHECK_FALSE(req.cookies.contains("session"));
+
+    auto trailer = req.trailers.get_one("Cookie");
+    REQUIRE(trailer.has_value());
+    CHECK(trailer.value() == "a=from_trailer; session=from_trailer");
+}
+
+namespace {
+
+// Parse a single request from `data` with a fresh parser.
+asio::awaitable<std::optional<httc::ParseResult>> parse_once(std::string data) {
+    auto reader = StringReader{};
+    httc::RequestParser parser{ MAX_HEADER_SIZE, MAX_BODY_SIZE, reader };
+    reader.set_data(std::move(data));
+    co_return co_await parser.next();
+}
+
+void check_rejected(
+    const std::optional<httc::ParseResult>& result, httc::RequestParserError expected
+) {
+    REQUIRE(result.has_value());
+    if (result->has_value()) {
+        INFO("request was accepted with body \"", result->value().body, "\"");
+        CHECK_FALSE(result->has_value());
+        return;
+    }
+    CHECK(static_cast<int>(result->error()) == static_cast<int>(expected));
+}
+
+}
+
+// RFC 9110 section 8.6: Content-Length = 1*DIGIT. Anything else is invalid framing and the
+// request must be rejected (RFC 9112 section 6.3), never parsed as a prefix of the value.
+ASYNC_TEST_CASE("Strict Content-Length parsing") {
+    const std::string start = "POST /submit HTTP/1.1\r\n";
+    const auto rejected = httc::RequestParserError::INVALID_HEADER;
+
+    SUBCASE("Trailing garbage") {
+        check_rejected(co_await parse_once(start + "Content-Length: 3abc\r\n\r\nxyz"), rejected);
+    }
+
+    SUBCASE("Hex prefix") {
+        check_rejected(co_await parse_once(start + "Content-Length: 0x3\r\n\r\nxyz"), rejected);
+    }
+
+    SUBCASE("Two numbers") {
+        check_rejected(co_await parse_once(start + "Content-Length: 3 4\r\n\r\nxyz"), rejected);
+    }
+
+    SUBCASE("Sign") {
+        check_rejected(co_await parse_once(start + "Content-Length: +3\r\n\r\nxyz"), rejected);
+    }
+
+    SUBCASE("Empty value") {
+        check_rejected(co_await parse_once(start + "Content-Length: \r\n\r\nxyz"), rejected);
+    }
+
+    SUBCASE("Conflicting duplicate headers") {
+        check_rejected(
+            co_await parse_once(start + "Content-Length: 0\r\nContent-Length: 3\r\n\r\nxyz"),
+            rejected
+        );
+    }
+
+    SUBCASE("Surrounding whitespace is allowed") {
+        auto result = co_await parse_once(start + "Content-Length:  3 \t\r\n\r\nxyz");
+        REQUIRE(result.has_value());
+        REQUIRE(result->has_value());
+        CHECK(result->value().body == "xyz");
+    }
+}
+
+// RFC 9112 section 7.1: chunk-size = 1*HEXDIG, optionally followed by chunk extensions
+// (";name" or ";name=value"). Anything else must be rejected.
+ASYNC_TEST_CASE("Strict chunk size parsing") {
+    const std::string start = "POST /submit HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n";
+    const auto rejected = httc::RequestParserError::INVALID_CHUNK_ENCODING;
+
+    SUBCASE("Trailing garbage") {
+        check_rejected(co_await parse_once(start + "3zz\r\nxyz\r\n0\r\n\r\n"), rejected);
+    }
+
+    SUBCASE("Hex prefix") {
+        check_rejected(co_await parse_once(start + "0x3\r\n\r\n"), rejected);
+    }
+
+    SUBCASE("Sign") {
+        check_rejected(co_await parse_once(start + "+3\r\nxyz\r\n0\r\n\r\n"), rejected);
+    }
+
+    SUBCASE("Chunk extensions are allowed") {
+        auto result = co_await parse_once(start + "3;name=value\r\nxyz\r\n0;last\r\n\r\n");
+        REQUIRE(result.has_value());
+        REQUIRE(result->has_value());
+        CHECK(result->value().body == "xyz");
+    }
+}
+
+namespace {
+
+// Render cookies sorted by name as "a=1, b=2" so mismatches are readable in test output.
+std::string format_cookies(const httc::Request& req) {
+    std::vector<std::pair<std::string_view, std::string_view>> sorted(
+        req.cookies.begin(), req.cookies.end()
+    );
+    std::ranges::sort(sorted);
+    std::string out;
+    for (const auto& [name, value] : sorted) {
+        if (!out.empty()) {
+            out += ", ";
+        }
+        out += std::string(name) + "=" + std::string(value);
+    }
+    return out;
+}
+
+// Parse a request with the given Cookie line. Returns an empty Request (no cookies) if it
+// was rejected, after recording a failed check, so the remaining checks still run.
+asio::awaitable<httc::Request> parse_with_cookie_line(std::string cookie_line) {
+    auto result = co_await parse_once("GET / HTTP/1.1\r\n" + cookie_line + "\r\n\r\n");
+    CHECK(result.has_value());
+    if (result.has_value()) {
+        INFO("request rejected with error ", static_cast<int>(result->error()));
+        CHECK(result->has_value());
+        if (result->has_value()) {
+            co_return std::move(result->value());
+        }
+    }
+    co_return httc::Request{};
+}
+
+}
+
+// A slightly malformed Cookie header must never fail the whole request: well-formed pairs are
+// kept and malformed ones skipped. Go net/http, axum, actix-web and drogon all accept every
+// request below. Where they disagree on the resulting cookies, the expectation follows the RFC.
+ASYNC_TEST_CASE("Lenient Cookie header parsing") {
+    SUBCASE("No space after semicolon") {
+        auto req = co_await parse_with_cookie_line("Cookie: a=1;b=2");
+        CHECK(format_cookies(req) == "a=1, b=2");
+    }
+
+    SUBCASE("Trailing semicolon") {
+        auto req = co_await parse_with_cookie_line("Cookie: a=1;");
+        CHECK(format_cookies(req) == "a=1");
+    }
+
+    SUBCASE("Empty pair") {
+        auto req = co_await parse_with_cookie_line("Cookie: a=1; ; b=2");
+        CHECK(format_cookies(req) == "a=1, b=2");
+    }
+
+    SUBCASE("Extra spaces") {
+        auto req = co_await parse_with_cookie_line("Cookie: a=1;  b=2");
+        CHECK(format_cookies(req) == "a=1, b=2");
+    }
+
+    SUBCASE("Space inside a value") {
+        auto req = co_await parse_with_cookie_line("Cookie: a=x y; b=2");
+        CHECK(format_cookies(req) == "a=x y, b=2");
+    }
+
+    // Browsers send a nameless cookie (empty name, value "flag"; RFC 6265bis) as just its
+    // value. It cannot be looked up by name, so it is dropped, like axum, actix-web and drogon.
+    SUBCASE("Pair without '='") {
+        auto req = co_await parse_with_cookie_line("Cookie: a=1; flag; b=2");
+        CHECK(format_cookies(req) == "a=1, b=2");
+    }
+
+    // The quotes are part of the value (RFC 6265 section 4.1.1), so they are kept, like axum
+    // and drogon.
+    SUBCASE("Quoted value") {
+        auto req = co_await parse_with_cookie_line("Cookie: a=\"1\"; b=2");
+        CHECK(format_cookies(req) == "a=\"1\", b=2");
+    }
+}
+
+// Header names are case-insensitive (RFC 9110 section 5.1), and proxies converting from
+// HTTP/2 send them lowercase.
+ASYNC_TEST_CASE("Cookie header name is case-insensitive") {
+    for (const std::string name : { "cookie", "COOKIE", "cOoKiE" }) {
+        CAPTURE(name);
+        auto req = co_await parse_with_cookie_line(name + ": a=1; b=2");
+        CHECK(format_cookies(req) == "a=1, b=2");
+        CHECK_FALSE(req.headers.get_one("Cookie").has_value());
+    }
+}
